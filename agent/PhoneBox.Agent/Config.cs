@@ -83,6 +83,10 @@ public sealed class AgentConfig
     public SlackConfig Slack { get; set; } = new();
     /// <summary>An MQTT broker the agent connects to (off by default). Like the Home Assistant token, none of it goes to the phone.</summary>
     public MqttConfig Mqtt { get; set; } = new();
+    /// <summary>Klipper printers on the local network, read through Moonraker (off by default). The phone gets their names and state, never their addresses or API keys.</summary>
+    public KlipperConfig Klipper { get; set; } = new();
+    /// <summary>Bambu Lab printers on the local network (off by default). The phone gets their names and reports, never their access codes.</summary>
+    public BambuConfig Bambu { get; set; } = new();
     /// <summary>The phone's microphone, played into a virtual audio cable (Windows; off by default).</summary>
     public PhoneMicConfig PhoneMic { get; set; } = new();
 
@@ -145,9 +149,13 @@ public sealed class AgentConfig
         charge = new { Charge.Enabled, Charge.Min, Charge.Max, Charge.Reminders, Charge.ReminderAutoDismiss },
         // OpenCode prompts: how long the Allow always button waits before it can be pressed (it saves a pattern)
         opencode = new { OpenCode.AlwaysCountdownSec },
-        // the WorkBuddy switches as booleans: the phone's self-check card follows them (the
-        // settings file, the timeouts and the paths all stay on this computer)
-        workBuddy = new { WorkBuddy.PhoneApprovals, WorkBuddy.Sessions, WorkBuddy.OnlyWhenAway },
+        // the WorkBuddy switches as booleans: the phone's self-check card follows them, and ShowProgress is the
+        // one the settings page needs back to draw its own checkbox from the saved file (the settings file, the
+        // timeouts and the paths all stay on this computer). ShareSessionTitles rides along for the same reason:
+        // the settings page has a checkbox of its own for it, and a checkbox drawn from a stale value would lie.
+        // ProgressDetail rides too: the row's own step rendering is the phone's choice to draw, but the phone can
+        // only draw what it is told (an older agent that sends no field reads as off on the phone).
+        workBuddy = new { WorkBuddy.PhoneApprovals, WorkBuddy.Sessions, WorkBuddy.OnlyWhenAway, WorkBuddy.ShowProgress, WorkBuddy.ShareSessionTitles, ProgressDetail = WorkBuddy.ProgressDetail.ToString().ToLowerInvariant() },
         // the bridge switches: the phone's Phone bridge screen follows them (nothing here is a secret). "supported" is what the
         // panel's Phone bridge button waits for: on Windows and Linux there is no bridge, and the screen could only say so.
         bridge = new { Bridge.Clipboard, Bridge.Notifications, Bridge.CopyCodes, supported = bridgeExists ?? BridgeConfig.PlatformHasBridge },
@@ -289,6 +297,9 @@ public sealed class DisplayConfig
     /// <summary>Play a chime when a permission prompt appears on the phone, at the finish sound's volume.</summary>
     [JsonConverter(typeof(OptInBoolJsonConverter))]
     public bool ApprovalSound { get; set; }
+    /// <summary>Play a chime when a notification arrives, at the finish sound's volume. A notification's own "sound" wins.</summary>
+    [JsonConverter(typeof(OptInBoolJsonConverter))]
+    public bool NotifySound { get; set; }
     /// <summary>Sound volume (% of the phone's media volume).</summary>
     public int FinishSoundVolume { get; set; } = 70;
     /// <summary>The phone's volume keys switch pages.</summary>
@@ -321,8 +332,11 @@ public sealed class DisplayConfig
     /// page holds more widgets. Off by default: turning it on changes how an arranged tablet looks.
     /// </summary>
     public bool TabletRows { get; set; }
-    /// <summary>default, amoled, midnight, warm or graphite.</summary>
+    /// <summary>default, amoled, midnight, warm, graphite or white.</summary>
     public string Theme { get; set; } = "default";
+    /// <summary>Reduce motion and fast widget refreshes on e-ink displays.</summary>
+    [JsonConverter(typeof(OptInBoolJsonConverter))]
+    public bool EInk { get; set; }
     /// <summary>Accent colour (background glow, page dots), e.g. "#2dd4bf".</summary>
     public string Accent { get; set; } = "#2dd4bf";
     /// <summary>Tint the background with the album art's colour while music plays.</summary>
@@ -375,6 +389,14 @@ public sealed class DisplayConfig
     public int MinDwellSec { get; set; } = 15;
     /// <summary>A rule keeps its page at most this many minutes, then the idle return may take over; 0 = as long as the rule lasts.</summary>
     public int HoldMaxMin { get; set; } = 30;
+    /// <summary>Automatically cycle through the pages every <see cref="RotationSec"/> seconds. A rule holding its page
+    /// still wins while it lasts, and the phone still waits until you are done touching it.</summary>
+    public bool RotationEnabled { get; set; }
+    /// <summary>Seconds between two rotation steps. Below the phone's "at least between two automatic switches" the
+    /// phone paces the switches itself, so raise both together for a fast cycle.</summary>
+    public int RotationSec { get; set; } = 15;
+    /// <summary>Page ids to rotate through, in order; null or empty = every enabled page.</summary>
+    public List<string>? RotationPages { get; set; }
 }
 
 public sealed class LanConfig
@@ -521,10 +543,43 @@ public sealed class WorkBuddyConfig
     /// <summary>Show WorkBuddy's live sessions on the AI sessions widget (off by default: sharing
     /// what you chat about is opt-in, like OpenCode's and Cursor's).</summary>
     public bool Sessions { get; set; }
+    /// <summary>Show each WorkBuddy chat's own task progress on the phone: how many of its tasks are done, the total,
+    /// and the step running now. Off by default — a chat's task list is its plan, which says what you are working on,
+    /// so it stays here until you ask for it (like the sessions themselves).</summary>
+    // a hand-edited "showProgress": 0 must read as off rather than fail the whole file, which would leave the previous
+    // config (and so the previous value of this switch) in force
+    [JsonConverter(typeof(OptInBoolJsonConverter))]
+    public bool ShowProgress { get; set; }
+    /// <summary>Show the text of those two things on the phone: the step running now ("Sum the quarter · 3/7") and
+    /// the names of the files the last turn touched. Both are sentences from the chat, so they stay here unless this
+    /// is turned on, like Claude's shareSessionTitles. With it off the counts are still shared — "3/7" and
+    /// "3 files · +127 −40" are numbers, and a number names nothing.</summary>
+    // same reason as ShowProgress: a hand-edited 0 is off, not a document the whole config fails on
+    [JsonConverter(typeof(OptInBoolJsonConverter))]
+    public bool ShareSessionTitles { get; set; }
+    /// <summary>How much of a chat's step list the session row itself carries: "off" keeps the
+    /// steps to the details panel (the row shows only the count and the running step), "compact"
+    /// adds a per-step segment bar to the row, "full" expands every step's name and status under
+    /// the row. It rides on showProgress and shareSessionTitles: the row draws nothing the two
+    /// switches do not already share, so this only shapes where it lands. Off by default, like
+    /// everything here.</summary>
+    // a hand-edited "progressDetail": 3 or "" reads as off rather than fail the whole file,
+    // the same way a hand-edited 0 above does
+    [JsonConverter(typeof(OptInEnumJsonConverter<WorkBuddyProgressDetail>))]
+    public WorkBuddyProgressDetail ProgressDetail { get; set; } = WorkBuddyProgressDetail.Off;
     /// <summary>How long the phone may answer before WorkBuddy asks in its own UI.</summary>
     public int TimeoutSec { get; set; } = 90;
     /// <summary>Only use the phone when the PC has been idle for a minute.</summary>
     public bool OnlyWhenAway { get; set; }
+}
+
+/// <summary>How far a session row itself draws a chat's step list: not at all (the details panel
+/// keeps it), a segment bar with the running step, or every step expanded under the row.</summary>
+public enum WorkBuddyProgressDetail
+{
+    Off = 0,
+    Compact = 1,
+    Full = 2,
 }
 
 public sealed class OpenCodeConfig
@@ -693,6 +748,9 @@ public sealed class RuleConfig
     /// </summary>
     public string? Op { get; set; }
     public string? Arg { get; set; }
+    /// <summary>Notify action: chime even when <see cref="DisplayConfig.NotifySound"/> is off; false follows that option.</summary>
+    [JsonConverter(typeof(OptInBoolJsonConverter))]
+    public bool Sound { get; set; }
 
     public static readonly string[] Triggers = ["session-waiting", "session-busy", "media-playing", "process-running", "app-in-front", "mic-in-use", "camera-in-use", "obs-live", "calendar-event", "calendar-soon",
         "cpu-above", "cpu-temp-above", "phone-battery-temp-above", "idle", "time", "push", "quota-above", "review-requested", "ci-failed", "battery-low", "ping-high", "always"];
@@ -741,7 +799,9 @@ public sealed class PhoneMicConfig
 public sealed class ObsConfig
 {
     public bool Enabled { get; set; }
-    public string Url { get; set; } = "ws://127.0.0.1:4455";
+    /// <summary>The address an empty one stands for (ConfigStore.Normalize puts it back).</summary>
+    internal const string DefaultUrl = "ws://127.0.0.1:4455";
+    public string Url { get; set; } = DefaultUrl;
     public string? Password { get; set; }
 }
 
@@ -905,12 +965,18 @@ public sealed partial class ConfigStore(string path)
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    /// <summary>Retain a secret redacted from settings GETs when a client sends it back as missing or null.</summary>
-    internal static bool PreserveSteamApiKey(AgentConfig? proposed, string? storedKey)
+    /// <summary>
+    /// Puts back each write-only secret the settings page leaves out of a save: the MQTT password, the Slack token, the
+    /// Klipper printers' API keys and the Bambu Lab printers' access codes. Every check runs on its own; true when any
+    /// put one back, so the body is written again from <paramref name="proposed"/>.
+    /// </summary>
+    internal static bool KeepWriteOnly(AgentConfig? proposed, AgentConfig current)
     {
-        if (proposed?.Steam is not { ApiKey: null } steam || storedKey is null) return false;
-        steam.ApiKey = storedKey;
-        return true;
+        var kept = MqttConfig.KeepPassword(proposed, current.Mqtt);
+        kept |= SlackConfig.KeepToken(proposed, current.Slack);
+        kept |= KlipperConfig.KeepApiKeys(proposed, current.Klipper);
+        kept |= BambuConfig.KeepAccessCodes(proposed, current.Bambu);
+        return kept;
     }
 
     private readonly Lock _lock = new();
@@ -1079,6 +1145,7 @@ public sealed partial class ConfigStore(string path)
         c.WorkBuddy.TimeoutSec = Math.Clamp(c.WorkBuddy.TimeoutSec, 10, 3600);
         c.Display ??= new();
         c.Display.Appearance?.Normalize();
+        c.Display.Theme = c.Display.Theme is "amoled" or "midnight" or "warm" or "graphite" or "white" ? c.Display.Theme : "default";
         c.Display.Hour12 = Hour12JsonConverter.Normalize(c.Display.Hour12);
         c.Display.WeekStart = c.Display.WeekStart is "auto" or "sunday" ? c.Display.WeekStart : "monday";
         c.Display.PageBar = c.Display.PageBar is "dots" or "auto" or "bar" or "hidden" ? c.Display.PageBar : "dots";
@@ -1097,6 +1164,7 @@ public sealed partial class ConfigStore(string path)
         c.Display.TouchGraceSec = Math.Clamp(c.Display.TouchGraceSec, 0, 600);
         c.Display.MinDwellSec = Math.Clamp(c.Display.MinDwellSec, 0, 600);
         c.Display.HoldMaxMin = Math.Clamp(c.Display.HoldMaxMin, 0, 1440);
+        c.Display.RotationSec = Math.Clamp(c.Display.RotationSec, 5, 3600);
         c.Display.FinishSoundVolume = Math.Clamp(c.Display.FinishSoundVolume, 10, 100);
         c.Display.Standby = c.Display.Standby?.Trim().ToLowerInvariant() switch { "power" => "power", "data" => "data", _ => "off" };
         c.Display.StandbyGraceSec = Math.Clamp(c.Display.StandbyGraceSec, 3, 600);
@@ -1142,6 +1210,14 @@ public sealed partial class ConfigStore(string path)
             : originalPageIds.TryGetValue(id.Trim(), out var trimmed) ? trimmed
             : id.Trim();
         c.Display.HomePage = string.IsNullOrWhiteSpace(c.Display.HomePage) ? null : PageId(c.Display.HomePage).Trim();
+        // rotation keeps only ids that name a page that exists; an unknown-only list is the same as no list
+        if (c.Display.RotationPages is { } rotation)
+        {
+            var keep = rotation.Where(id => !string.IsNullOrWhiteSpace(id)).Select(PageId).Distinct().ToList();
+            var existing = c.Pages.Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+            keep.RemoveAll(id => !existing.Contains(id));
+            c.Display.RotationPages = keep.Count > 0 ? keep : null;
+        }
 
         var used = new HashSet<string>();
         c.Shortcuts = (c.Shortcuts ?? []).Where(s => s is not null).ToList(); // "shortcuts": [null] in a hand-written file
@@ -1215,6 +1291,8 @@ public sealed partial class ConfigStore(string path)
         c.Ping.Adapters = (c.Ping.Adapters ?? []).Where(a => !string.IsNullOrWhiteSpace(a)).Select(a => a.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(16).ToList();
         c.Obs ??= new();
         c.Mqtt = MqttConfig.Normalized(c.Mqtt);
+        c.Klipper = KlipperConfig.Normalized(c.Klipper);
+        c.Bambu = BambuConfig.Normalized(c.Bambu);
         c.PhoneMic ??= new();
         var mic = c.PhoneMic;
         if (!ScrcpyAudio.MicSources.Contains(mic.Source)) mic.Source = "mic-camcorder";
@@ -1231,7 +1309,7 @@ public sealed partial class ConfigStore(string path)
         c.Steam.ApiKey = string.IsNullOrWhiteSpace(c.Steam.ApiKey) ? null : c.Steam.ApiKey.Trim();
         c.Slack ??= new();
         c.Slack.Token = string.IsNullOrWhiteSpace(c.Slack.Token) ? null : c.Slack.Token.Trim();
-        if (string.IsNullOrWhiteSpace(c.Obs.Url)) c.Obs.Url = "ws://127.0.0.1:4455";
+        if (string.IsNullOrWhiteSpace(c.Obs.Url)) c.Obs.Url = ObsConfig.DefaultUrl;
         c.HomeAssistant ??= new();
         c.HomeAssistant.Url = string.IsNullOrWhiteSpace(c.HomeAssistant.Url) ? null : c.HomeAssistant.Url.Trim().TrimEnd('/');
         c.HomeAssistant.Token = string.IsNullOrWhiteSpace(c.HomeAssistant.Token) ? null : c.HomeAssistant.Token.Trim();
@@ -1756,6 +1834,34 @@ internal sealed class OptInBoolJsonConverter : JsonConverter<bool>
 
     public override void Write(Utf8JsonWriter writer, bool value, JsonSerializerOptions options) =>
         writer.WriteBooleanValue(value);
+}
+
+/// <summary>Reads an enum from a string ("compact") or a number, and falls back to the default
+/// (Off) for anything else — a hand-edited value must not fail the whole file, the same way a
+/// hand-edited 0 cannot turn OptInBool on. Writes the lower-case string name.</summary>
+internal sealed class OptInEnumJsonConverter<T> : JsonConverter<T> where T : struct, Enum
+{
+    private readonly T _default = default;
+
+    public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var name = reader.GetString();
+            // TryParse also answers "3" with the raw value 3 (Parse accepts undefined numeric
+            // strings), so a successful parse is only final when the value is defined at all
+            if (name is not null && Enum.TryParse<T>(name, ignoreCase: true, out var parsed) && Enum.IsDefined(parsed)) return parsed;
+            reader.Skip();
+            return _default;
+        }
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var n) && Enum.IsDefined(typeof(T), n))
+            return (T)Enum.ToObject(typeof(T), n);
+        reader.Skip();
+        return _default;
+    }
+
+    public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value.ToString().ToLowerInvariant());
 }
 
 /// <summary>Keep optional layout flags out of legacy layouts unless they are explicitly enabled.</summary>
